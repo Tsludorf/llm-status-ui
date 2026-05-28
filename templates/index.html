@@ -31,6 +31,10 @@
         LocalWiki
         <span id="localwikiTabStatus" class="tab-dot tab-dot-bad" aria-hidden="true"></span>
       </button>
+      <button class="tab" data-tab-target="factsetTab">
+        FactSet OAuth
+        <span id="factsetTabStatus" class="tab-dot tab-dot-bad" aria-hidden="true"></span>
+      </button>
     </nav>
 
     <section id="servicesTab" class="tab-panel active">
@@ -78,6 +82,57 @@
         <div id="localwikiSources" class="cards"></div>
       </section>
     </section>
+
+    <section id="factsetTab" class="tab-panel">
+      <section>
+        <h2>FactSet OAuth</h2>
+        <p class="help">Server-side OAuth 2.0 client-credentials setup for FactSet SDK integrations.</p>
+        <div class="factset-grid">
+          <article class="card">
+            <h3>FactSet OAuth Status</h3>
+            <div id="factsetStatusGrid" class="status-grid"></div>
+          </article>
+          <article class="card">
+            <h3>Credential Configuration</h3>
+            <label for="factsetConfigPath"><strong>FactSet app-config.json path:</strong></label>
+            <input id="factsetConfigPath" type="text" placeholder="./data/secrets/factset/app-config.json" />
+            <div class="factset-actions">
+              <button id="factsetSaveBtn">Save Config Path</button>
+              <button id="factsetTestBtn" class="secondary">Test FactSet OAuth</button>
+              <button id="factsetClearBtn" class="secondary">Clear Config</button>
+            </div>
+            <label for="factsetConfigUpload"><strong>Upload app-config.json:</strong></label>
+            <input id="factsetConfigUpload" type="file" accept="application/json,.json" />
+            <div class="factset-actions">
+              <button id="factsetUploadBtn">Upload Config File</button>
+              <button id="factsetRefreshBtn" class="secondary">Refresh SDK Status</button>
+            </div>
+            <pre id="factsetMessage">No action run yet.</pre>
+          </article>
+        </div>
+      </section>
+
+      <section>
+        <h2>SDK / Package Readiness</h2>
+        <table id="factsetSdkTable" class="sdk-table">
+          <thead><tr><th>Package</th><th>Status</th><th>Version</th></tr></thead>
+          <tbody></tbody>
+        </table>
+        <p class="help">Install command:</p>
+        <pre>source /home/loc-llm/warlock_ingester/.venv/bin/activate
+python -m pip install fds.sdk.utils fds.sdk.FactSetEntity fds.sdk.FactSetFundamentals fds.sdk.FactSetEstimates fds.sdk.FactSetPrices fds.sdk.GlobalFilings fds.sdk.Formula fds.sdk.FactSetNER</pre>
+      </section>
+
+      <section>
+        <h2>Integration Notes</h2>
+        <ul>
+          <li>FactSet OAuth uses server-side client-credentials authentication.</li>
+          <li>The dashboard stores only a config path or uploaded filename metadata.</li>
+          <li>Access tokens and private-key material are never sent to the browser.</li>
+          <li>This setup prepares LocalWiki for future FactSet ingestion connectors.</li>
+        </ul>
+      </section>
+    </section>
   </main>
 
 <script>
@@ -99,7 +154,18 @@ const tabButtons = document.querySelectorAll('[data-tab-target]');
 const tabPanels = document.querySelectorAll('.tab-panel');
 const servicesTabStatusEl = document.getElementById('servicesTabStatus');
 const localwikiTabStatusEl = document.getElementById('localwikiTabStatus');
+const factsetTabStatusEl = document.getElementById('factsetTabStatus');
 const serviceActionOutputEl = document.getElementById('serviceActionOutput');
+const factsetStatusGridEl = document.getElementById('factsetStatusGrid');
+const factsetSdkTbodyEl = document.querySelector('#factsetSdkTable tbody');
+const factsetConfigPathEl = document.getElementById('factsetConfigPath');
+const factsetConfigUploadEl = document.getElementById('factsetConfigUpload');
+const factsetMessageEl = document.getElementById('factsetMessage');
+const factsetSaveBtn = document.getElementById('factsetSaveBtn');
+const factsetUploadBtn = document.getElementById('factsetUploadBtn');
+const factsetTestBtn = document.getElementById('factsetTestBtn');
+const factsetClearBtn = document.getElementById('factsetClearBtn');
+const factsetRefreshBtn = document.getElementById('factsetRefreshBtn');
 
 function esc(str) {
   return String(str)
@@ -358,6 +424,97 @@ function renderLocalwikiStatus(data) {
   setTabStatus(localwikiTabStatusEl, !hasLocalwikiProblem);
 }
 
+function pretty(v) {
+  if (v === null || v === undefined || v === '') return 'Not Set';
+  return String(v);
+}
+
+function renderFactsetStatus(data) {
+  const status = String(data.last_test_status || 'never_tested').toLowerCase();
+  const healthy = data.configured && status === 'success';
+  setTabStatus(factsetTabStatusEl, healthy);
+
+  factsetStatusGridEl.innerHTML = `
+    <div><strong>Configured</strong></div><div>${data.configured ? 'Yes' : 'No'}</div>
+    <div><strong>Auth Method</strong></div><div>OAuth 2.0 Client Credentials</div>
+    <div><strong>Config Source</strong></div><div>${esc(pretty(data.config_source))}</div>
+    <div><strong>Config Path</strong></div><div>${esc(pretty(data.config_path_display))}</div>
+    <div><strong>Uploaded Filename</strong></div><div>${esc(pretty(data.uploaded_filename))}</div>
+    <div><strong>Last Test</strong></div><div>${esc(pretty(data.last_test_status))}</div>
+    <div><strong>Token Status</strong></div><div>${esc(pretty(data.token_status))}</div>
+    <div><strong>Token Expires At</strong></div><div>${esc(pretty(data.token_expires_at))}</div>
+    <div><strong>Last Tested At</strong></div><div>${esc(pretty(data.last_tested_at))}</div>
+    <div><strong>Error Summary</strong></div><div>${esc(pretty(data.last_error_summary))}</div>
+  `;
+
+  if (data.config_path_display) {
+    factsetConfigPathEl.value = data.config_path_display;
+  }
+
+  factsetSdkTbodyEl.innerHTML = '';
+  const sdk = data.sdk || {};
+  Object.keys(sdk).forEach((name) => {
+    const item = sdk[name] || {};
+    const tr = document.createElement('tr');
+    tr.innerHTML = `<td>${esc(name)}</td><td>${item.installed ? 'Installed' : 'Missing'}</td><td>${esc(pretty(item.version))}</td>`;
+    factsetSdkTbodyEl.appendChild(tr);
+  });
+}
+
+async function refreshFactsetStatus() {
+  try {
+    const res = await fetch('/api/integrations/factset/status', { cache: 'no-store' });
+    const data = await res.json();
+    renderFactsetStatus(data);
+  } catch (err) {
+    factsetMessageEl.textContent = `Failed to load FactSet status: ${err}`;
+    setTabStatus(factsetTabStatusEl, false);
+  }
+}
+
+async function saveFactsetConfigPath() {
+  const config_path = (factsetConfigPathEl.value || '').trim();
+  const res = await fetch('/api/integrations/factset/config', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ config_path })
+  });
+  const data = await res.json();
+  factsetMessageEl.textContent = data.message || (data.ok ? 'Saved' : 'Save failed');
+  await refreshFactsetStatus();
+}
+
+async function uploadFactsetConfig() {
+  if (!factsetConfigUploadEl.files || factsetConfigUploadEl.files.length === 0) {
+    factsetMessageEl.textContent = 'Choose a JSON file first.';
+    return;
+  }
+  const file = factsetConfigUploadEl.files[0];
+  const content = await file.text();
+  const res = await fetch('/api/integrations/factset/upload', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ filename: file.name, content })
+  });
+  const data = await res.json();
+  factsetMessageEl.textContent = data.message || (data.ok ? 'Uploaded' : 'Upload failed');
+  await refreshFactsetStatus();
+}
+
+async function testFactsetOauth() {
+  const res = await fetch('/api/integrations/factset/test', { method: 'POST' });
+  const data = await res.json();
+  factsetMessageEl.textContent = data.message || (data.ok ? 'Success' : 'Failed');
+  await refreshFactsetStatus();
+}
+
+async function clearFactsetConfig() {
+  const res = await fetch('/api/integrations/factset/clear', { method: 'POST' });
+  const data = await res.json();
+  factsetMessageEl.textContent = data.message || (data.ok ? 'Cleared' : 'Clear failed');
+  await refreshFactsetStatus();
+}
+
 async function refreshLocalwiki() {
   try {
     const res = await fetch('/api/localwiki/status', { cache: 'no-store' });
@@ -430,6 +587,7 @@ async function refresh() {
     renderPorts(data.ports || []);
     rawEl.textContent = JSON.stringify(data, null, 2);
     await refreshLocalwiki();
+    await refreshFactsetStatus();
   } catch (err) {
     overallEl.className = 'overall bad';
     overallEl.querySelector('h2').textContent = 'Overall status: Unable to fetch data';
@@ -441,6 +599,11 @@ async function refresh() {
 refreshBtn.addEventListener('click', refresh);
 venvStartBtn.addEventListener('click', startLocalwikiVenv);
 sourcesUpdateBtn.addEventListener('click', runSourcesUpdate);
+factsetSaveBtn.addEventListener('click', saveFactsetConfigPath);
+factsetUploadBtn.addEventListener('click', uploadFactsetConfig);
+factsetTestBtn.addEventListener('click', testFactsetOauth);
+factsetClearBtn.addEventListener('click', clearFactsetConfig);
+factsetRefreshBtn.addEventListener('click', refreshFactsetStatus);
 document.querySelectorAll('[data-cmd]').forEach((btn) => {
   btn.addEventListener('click', () => runLocalwikiCommand(btn.dataset.cmd));
 });

@@ -1,11 +1,17 @@
 from __future__ import annotations
 
 import json
+import base64
+import importlib
+import importlib.metadata
+import importlib.util
+import os
 import socket
 import sqlite3
+import stat
 import subprocess
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -79,6 +85,20 @@ SERVICE_RESTART_COMMANDS: dict[str, str] = {
     "n8n": "docker restart n8n || docker restart n8n-main || pkill -f 'n8n start' ; nohup n8n start >/tmp/kilo/n8n.log 2>&1 </dev/null &",
     "Qdrant": "docker restart qdrant || docker restart qdrant-main",
 }
+
+FACTSET_STATE_PATH = LOCALWIKI_ROOT / "config" / "integrations" / "factset.json"
+FACTSET_UPLOAD_DIR = LOCALWIKI_ROOT / "data" / "secrets" / "factset"
+FACTSET_UPLOAD_PATH = FACTSET_UPLOAD_DIR / "app-config.json"
+FACTSET_PACKAGES = [
+    "fds.sdk.utils",
+    "fds.sdk.FactSetEntity",
+    "fds.sdk.FactSetFundamentals",
+    "fds.sdk.FactSetEstimates",
+    "fds.sdk.FactSetPrices",
+    "fds.sdk.GlobalFilings",
+    "fds.sdk.Formula",
+    "fds.sdk.FactSetNER",
+]
 
 
 def now_iso() -> str:
@@ -258,6 +278,151 @@ def list_open_ports() -> list[dict[str, Any]]:
 def write_backup_snapshot(data: dict[str, Any]) -> None:
     SNAPSHOT_PATH.parent.mkdir(parents=True, exist_ok=True)
     SNAPSHOT_PATH.write_text(json.dumps(data, indent=2), encoding="utf-8")
+
+
+def _factset_default_state() -> dict[str, Any]:
+    return {
+        "auth_method": "oauth2_client_credentials",
+        "config_source": "not_set",
+        "config_path": None,
+        "uploaded_filename": None,
+        "last_test_status": "never_tested",
+        "last_tested_at": None,
+        "token_expires_at": None,
+        "last_error_summary": None,
+    }
+
+
+def _load_factset_state() -> dict[str, Any]:
+    if not FACTSET_STATE_PATH.exists():
+        return _factset_default_state()
+    try:
+        loaded = json.loads(FACTSET_STATE_PATH.read_text(encoding="utf-8"))
+        merged = _factset_default_state()
+        merged.update(loaded)
+        return merged
+    except Exception:
+        state = _factset_default_state()
+        state["last_test_status"] = "failed"
+        state["last_error_summary"] = "FactSet integration state file is invalid."
+        return state
+
+
+def _save_factset_state(state: dict[str, Any]) -> None:
+    FACTSET_STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
+    FACTSET_STATE_PATH.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
+
+
+def _resolve_factset_config(state: dict[str, Any]) -> tuple[str | None, str]:
+    if state.get("config_path"):
+        return str(state.get("config_path")), str(state.get("config_source") or "path")
+    env_path = os.getenv("FACTSET_APP_CONFIG_PATH", "").strip()
+    if env_path:
+        return env_path, "environment_variable"
+    return None, "not_set"
+
+
+def _package_status(name: str) -> dict[str, Any]:
+    try:
+        spec = importlib.util.find_spec(name)
+    except ModuleNotFoundError:
+        spec = None
+    if spec is None:
+        return {"installed": False, "version": None}
+    try:
+        version = importlib.metadata.version(name)
+    except Exception:
+        version = "installed"
+    return {"installed": True, "version": version}
+
+
+def _factset_sdk_status() -> dict[str, dict[str, Any]]:
+    return {name: _package_status(name) for name in FACTSET_PACKAGES}
+
+
+def _parse_iso(value: Any) -> datetime | None:
+    if not value:
+        return None
+    try:
+        return datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+def _factset_token_status(expires_at: Any) -> str:
+    dt = _parse_iso(expires_at)
+    if dt is None:
+        return "unknown"
+    return "active" if dt > datetime.now(timezone.utc) else "expired"
+
+
+def _sanitize_factset_error(exc: Exception) -> str:
+    msg = str(exc) or exc.__class__.__name__
+    lowered = msg.lower()
+    for blocked in ["private", "secret", "token", "jwk", "key", "passphrase"]:
+        if blocked in lowered:
+            return "Invalid FactSet OAuth configuration."
+    return clip_text(msg, 240)
+
+
+def _decode_jwt_exp(token: str) -> str | None:
+    parts = token.split(".")
+    if len(parts) < 2:
+        return None
+    payload = parts[1] + "=" * ((4 - len(parts[1]) % 4) % 4)
+    try:
+        decoded = base64.urlsafe_b64decode(payload.encode("utf-8"))
+        payload_obj = json.loads(decoded.decode("utf-8"))
+        exp = payload_obj.get("exp")
+        if exp is None:
+            return None
+        return datetime.fromtimestamp(int(exp), tz=timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+    except Exception:
+        return None
+
+
+def _extract_token_expiry(token_obj: Any) -> str | None:
+    if token_obj is None:
+        return None
+    if isinstance(token_obj, dict):
+        if token_obj.get("expires_at"):
+            return str(token_obj.get("expires_at"))
+        if token_obj.get("expiration_time"):
+            return str(token_obj.get("expiration_time"))
+        if token_obj.get("expires_in"):
+            try:
+                return (datetime.now(timezone.utc) + timedelta(seconds=int(token_obj.get("expires_in")))).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+            except Exception:
+                return None
+        access_token = token_obj.get("access_token")
+        if isinstance(access_token, str):
+            return _decode_jwt_exp(access_token)
+        return None
+    if isinstance(token_obj, str):
+        return _decode_jwt_exp(token_obj)
+    if hasattr(token_obj, "expires_at"):
+        return str(getattr(token_obj, "expires_at"))
+    if hasattr(token_obj, "expiration_time"):
+        return str(getattr(token_obj, "expiration_time"))
+    return None
+
+
+def get_factset_status_payload() -> dict[str, Any]:
+    state = _load_factset_state()
+    config_path, config_source = _resolve_factset_config(state)
+    return {
+        "configured": bool(config_path),
+        "auth_method": "oauth2_client_credentials",
+        "config_source": config_source,
+        "config_path_display": config_path,
+        "uploaded_filename": state.get("uploaded_filename"),
+        "last_test_status": state.get("last_test_status", "never_tested"),
+        "last_tested_at": state.get("last_tested_at"),
+        "token_status": _factset_token_status(state.get("token_expires_at")),
+        "token_expires_at": state.get("token_expires_at"),
+        "last_error_summary": state.get("last_error_summary"),
+        "sdk": _factset_sdk_status(),
+    }
 
 
 def build_snapshot() -> dict[str, Any]:
@@ -585,6 +750,152 @@ def api_service_restart():
     service_name = str(body.get("service") or "").strip()
     result = restart_service(service_name)
     return jsonify(result), (200 if result.get("ok") else 502)
+
+
+@app.route("/api/integrations/factset/status")
+def api_factset_status():
+    return jsonify(get_factset_status_payload())
+
+
+@app.route("/api/integrations/factset/config", methods=["POST"])
+def api_factset_config():
+    body = request.get_json(silent=True) or {}
+    config_path = str(body.get("config_path") or "").strip()
+    if not config_path:
+        return jsonify({"ok": False, "configured": False, "message": "Config path is required."}), 400
+
+    path = Path(config_path).expanduser()
+    if not path.exists():
+        return jsonify({"ok": False, "configured": False, "message": "Config file not found."}), 400
+    if not path.is_file():
+        return jsonify({"ok": False, "configured": False, "message": "Config path is not a file."}), 400
+    if not os.access(path, os.R_OK):
+        return jsonify({"ok": False, "configured": False, "message": "Config file is unreadable."}), 400
+    if path.suffix.lower() != ".json":
+        return jsonify({"ok": False, "configured": False, "message": "Config filename should end with .json."}), 400
+
+    state = _load_factset_state()
+    state["auth_method"] = "oauth2_client_credentials"
+    state["config_source"] = "path"
+    state["config_path"] = str(path)
+    state["uploaded_filename"] = None
+    _save_factset_state(state)
+    return jsonify({"ok": True, "configured": True, "message": "FactSet config path saved."})
+
+
+@app.route("/api/integrations/factset/upload", methods=["POST"])
+def api_factset_upload():
+    body = request.get_json(silent=True) or {}
+    filename = str(body.get("filename") or "").strip()
+    content = str(body.get("content") or "")
+    if not filename:
+        return jsonify({"ok": False, "message": "Uploaded file name is required.", "error_code": "FACTSET_UPLOAD_INVALID"}), 400
+    if not filename.lower().endswith(".json"):
+        return jsonify({"ok": False, "message": "Uploaded filename must end with .json.", "error_code": "FACTSET_UPLOAD_INVALID"}), 400
+    if not content:
+        return jsonify({"ok": False, "message": "Uploaded file content is empty.", "error_code": "FACTSET_UPLOAD_EMPTY"}), 400
+    try:
+        parsed = json.loads(content)
+        if not isinstance(parsed, dict):
+            raise ValueError("invalid")
+    except Exception:
+        return jsonify({"ok": False, "message": "Invalid FactSet OAuth configuration.", "error_code": "FACTSET_UPLOAD_INVALID_JSON"}), 400
+
+    FACTSET_UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+    os.chmod(FACTSET_UPLOAD_DIR, stat.S_IRWXU)
+    FACTSET_UPLOAD_PATH.write_text(content, encoding="utf-8")
+    os.chmod(FACTSET_UPLOAD_PATH, stat.S_IRUSR | stat.S_IWUSR)
+
+    state = _load_factset_state()
+    state["auth_method"] = "oauth2_client_credentials"
+    state["config_source"] = "uploaded_file"
+    state["config_path"] = str(FACTSET_UPLOAD_PATH)
+    state["uploaded_filename"] = Path(filename).name
+    _save_factset_state(state)
+    return jsonify({
+        "ok": True,
+        "configured": True,
+        "message": "FactSet config uploaded successfully.",
+        "config_path_display": str(FACTSET_UPLOAD_PATH),
+        "uploaded_filename": Path(filename).name,
+    })
+
+
+@app.route("/api/integrations/factset/test", methods=["POST"])
+def api_factset_test():
+    state = _load_factset_state()
+    config_path, _config_source = _resolve_factset_config(state)
+    if not config_path:
+        state["last_test_status"] = "failed"
+        state["last_tested_at"] = now_iso()
+        state["last_error_summary"] = "Config path is not set."
+        _save_factset_state(state)
+        return jsonify({"ok": False, "status": "failed", "message": "Config path is not set.", "error_code": "FACTSET_CONFIG_NOT_SET"}), 400
+
+    path = Path(config_path).expanduser()
+    if not path.exists():
+        state["last_test_status"] = "failed"
+        state["last_tested_at"] = now_iso()
+        state["last_error_summary"] = "Config file not found."
+        _save_factset_state(state)
+        return jsonify({"ok": False, "status": "failed", "message": "Config file not found.", "error_code": "FACTSET_CONFIG_MISSING"}), 400
+    if not path.is_file():
+        return jsonify({"ok": False, "status": "failed", "message": "Config path is not a file.", "error_code": "FACTSET_CONFIG_INVALID_PATH"}), 400
+    if not os.access(path, os.R_OK):
+        return jsonify({"ok": False, "status": "failed", "message": "Config file is unreadable.", "error_code": "FACTSET_CONFIG_UNREADABLE"}), 400
+
+    try:
+        auth_mod = importlib.import_module("fds.sdk.utils.authentication")
+    except Exception:
+        state["last_test_status"] = "failed"
+        state["last_tested_at"] = now_iso()
+        state["last_error_summary"] = "SDK utility package is not installed."
+        _save_factset_state(state)
+        return jsonify({"ok": False, "status": "failed", "message": "SDK utility package is not installed.", "error_code": "FACTSET_SDK_UTILS_MISSING"}), 400
+
+    try:
+        client = auth_mod.ConfidentialClient(str(path))
+        token_obj = client.get_access_token()
+        if not token_obj:
+            state["last_test_status"] = "failed"
+            state["last_tested_at"] = now_iso()
+            state["last_error_summary"] = "Token request failed."
+            _save_factset_state(state)
+            return jsonify({"ok": False, "status": "failed", "message": "Token request failed.", "error_code": "FACTSET_OAUTH_FAILED"}), 400
+
+        expires_at = _extract_token_expiry(token_obj)
+        state["last_test_status"] = "success"
+        state["last_tested_at"] = now_iso()
+        state["token_expires_at"] = expires_at
+        state["last_error_summary"] = None
+        _save_factset_state(state)
+        return jsonify({
+            "ok": True,
+            "status": "success",
+            "message": "OAuth token acquired successfully. FactSet credentials are valid.",
+            "token_expires_at": expires_at,
+        })
+    except Exception as exc:
+        safe_message = _sanitize_factset_error(exc)
+        state["last_test_status"] = "failed"
+        state["last_tested_at"] = now_iso()
+        state["last_error_summary"] = safe_message
+        _save_factset_state(state)
+        return jsonify({"ok": False, "status": "failed", "message": safe_message, "error_code": "FACTSET_OAUTH_FAILED"}), 400
+
+
+@app.route("/api/integrations/factset/clear", methods=["POST"])
+def api_factset_clear():
+    state = _load_factset_state()
+    state["config_source"] = "not_set"
+    state["config_path"] = None
+    state["uploaded_filename"] = None
+    state["last_test_status"] = "never_tested"
+    state["last_tested_at"] = None
+    state["token_expires_at"] = None
+    state["last_error_summary"] = None
+    _save_factset_state(state)
+    return jsonify({"ok": True, "configured": False, "message": "FactSet integration config cleared."})
 
 
 if __name__ == "__main__":
